@@ -1,0 +1,12 @@
+# measurements of your own files
+cache/
+*.tmlib
+
+# built files
+*.exe
+*.vst3/
+__pycache__/
+
+# audio and models
+*.wav
+*.nam
