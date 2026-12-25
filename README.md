@@ -35,8 +35,10 @@ There is also `tone_match.py`, which matches from the command line without the p
 
 - Use a stem with only guitar in it, and more than a few seconds long.
 - It can't tell how distorted the amp is, so set the drive menu by ear.
-- It shows the EQ to use with an amp, but doesn't apply it.
-- TONEX presets are listed, but you have to open them in TONEX.
+- The graph shows the EQ it applies: highpass, low shelf, bell, high shelf and lowpass. You can switch it off.
+- Turn on **Design** to get the cab even closer: play for about 10 seconds, and it designs a low shelf, a wide bell and a
+  high shelf (up to 2 dB each) for what it hears. Press **Listen** again after changing your amp or guitar.
+- TONEX presets are listed, but you have to open them in TONEX. Put TONEX before this plugin to use the EQ on it.
 - So far it has been tested on made-up stems, not on real songs.
 
 ## Build

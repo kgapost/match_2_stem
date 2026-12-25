@@ -48,9 +48,25 @@ private:
     juce::String title;
 };
 
+/** The EQ that is applied: every band and the sum of them. */
+class EqView final : public juce::Component
+{
+public:
+    explicit EqView (ToneMatchProcessor&);
+    void paint (juce::Graphics&) override;
+    void resized() override;
+
+private:
+    ToneMatchProcessor& processor;
+    juce::ToggleButton on { "On" }, cuts { "Cuts" }, design { "Design" };
+    juce::TextButton listen { "Listen" };
+    juce::AudioProcessorValueTreeState::ButtonAttachment onAttachment, cutsAttachment, designAttachment;
+};
+
 class ToneMatchEditor final : public juce::AudioProcessorEditor,
                               public juce::FileDragAndDropTarget,
-                              private juce::ChangeListener
+                              private juce::ChangeListener,
+                              private juce::Timer
 {
 public:
     explicit ToneMatchEditor (ToneMatchProcessor&);
@@ -67,6 +83,7 @@ public:
 
 private:
     void changeListenerCallback (juce::ChangeBroadcaster*) override { refresh(); }
+    void timerCallback() override;
     void refresh();
     void setDragging (bool);
     void chooseFile (const juce::String& title, const juce::File& start, const juce::String& pattern, std::function<void (juce::File)>);
@@ -86,6 +103,7 @@ private:
 
     ResultTable cabs, amps, rigs;
     CurveView curve;
+    EqView eqView;
     const tonematch::MatchList* shownList = nullptr;
     int shownEntry = -1;
 

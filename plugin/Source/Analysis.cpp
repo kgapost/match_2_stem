@@ -1,4 +1,5 @@
 #include "Analysis.h"
+#include "Eq.h"
 
 #include <juce_dsp/juce_dsp.h>
 
@@ -108,11 +109,43 @@ static VectorXd toBands (const std::vector<double>& power, double rate)
     return out;
 }
 
+int getFrameSize (double rate) { return 1 << (int) std::lround (std::log2 (rate / 3)); }
+
+VectorXd measureFrame (const float* samples, int n, double rate)
+{
+    juce::dsp::FFT fft (juce::roundToInt (std::log2 (n)));
+    std::vector<float> buffer ((size_t) n * 2, 0.0f);
+    for (int i = 0; i < n; ++i)
+        buffer[(size_t) i] = samples[i] * (float) (0.5 - 0.5 * std::cos (juce::MathConstants<double>::twoPi * i / (n - 1)));
+    fft.performFrequencyOnlyForwardTransform (buffer.data(), true);
+    std::vector<double> power ((size_t) n / 2 + 1);
+    for (size_t i = 0; i < power.size(); ++i)
+        power[i] = juce::square ((double) buffer[i]);
+    return toBands (power, rate);
+}
+
+VectorXf measureIr (const juce::AudioBuffer<float>& ir, double rate)
+{
+    const int order = (int) std::ceil (std::log2 (juce::jmax (rate / 2, (double) ir.getNumSamples())));
+    const auto n = (size_t) 1 << order;
+    juce::dsp::FFT fft (order);
+    std::vector<double> power (n / 2 + 1, 0.0);
+    for (int c = 0; c < ir.getNumChannels(); ++c)
+    {
+        std::vector<float> buffer (n * 2, 0.0f);
+        std::copy_n (ir.getReadPointer (c), ir.getNumSamples(), buffer.begin());
+        fft.performFrequencyOnlyForwardTransform (buffer.data(), true);
+        for (size_t i = 0; i < power.size(); ++i)
+            power[i] += juce::square ((double) buffer[i]);
+    }
+    return toBands (power, rate).cast<float>();
+}
+
 StemSpectra measureStem (const juce::AudioBuffer<float>& audio, double rate)
 {
     constexpr int maxParts = 8;
-    const int order = (int) std::lround (std::log2 (rate / 3));
-    const int n = 1 << order, hop = n / 2, channels = audio.getNumChannels();
+    const int n = getFrameSize (rate), order = juce::roundToInt (std::log2 (n));
+    const int hop = n / 2, channels = audio.getNumChannels();
     const int length = juce::jmax (n, audio.getNumSamples());
 
     std::vector<int> starts;
@@ -273,6 +306,15 @@ static MatrixXf gather (const Library& library, const std::vector<int>& entries,
     return m;
 }
 
+/** 1/f in every band: stands in for the unknown amp when only cabs are compared. */
+static VectorXf genericSource()
+{
+    VectorXf pink (numBands);
+    for (int i = 0; i < numBands; ++i)
+        pink[i] = 1.0f / (float) centre (i);
+    return pink;
+}
+
 MatchList matchResonances (const StemSpectra& stem, const Library& library, const Settings& s, bool fullRigs)
 {
     MatchList list;
@@ -329,12 +371,7 @@ MatchList matchResonances (const StemSpectra& stem, const Library& library, cons
         const double steady = juce::jmax (stemDetail.cast<double>().squaredNorm() / n - smooth.mean(), 0.05 * smooth.mean());
         trust = (steady / (steady + smooth.array() + 1e-12)).matrix();
     }
-    VectorXf pink (numBands), byFrequency (numBands);
-    for (int i = 0; i < numBands; ++i)
-    {
-        byFrequency[i] = (float) centre (i);
-        pink[i] = 1.0f / byFrequency[i];
-    }
+    const VectorXf pink = genericSource(), byFrequency = pink.cwiseInverse();
     const VectorXd level = curves (mean.cwiseProduct (byFrequency)).col (0).cast<double>();
     trust = trust.array() * ((level.array() - level.maxCoeff() + 45) / 20).max (0.0).min (1.0);
     const VectorXf p = (trust / trust.sum()).cast<float>();
@@ -370,60 +407,25 @@ MatchList matchResonances (const StemSpectra& stem, const Library& library, cons
 }
 
 //==============================================================================
-/** Response in dB of a standard (RBJ cookbook) shelf or bell. type: 0 low shelf, 1 bell, 2 high shelf. */
-static double eqResponse (int type, double f0, double gain, double q, double f)
+/** Best gains within the limit for every column of `target` (stem minus candidate, in dB). */
+static std::vector<Match> solveEq (const Curves& curves, const MatrixXd& target, const Settings& s, MatrixXd& residual)
 {
-    constexpr double rate = 48000;
-    const double A = std::pow (10.0, gain / 40), w0 = juce::MathConstants<double>::twoPi * f0 / rate;
-    const double cs = std::cos (w0), alpha = std::sin (w0) / (2 * q);
-    double b[3], a[3];
-    if (type == 1)
-    {
-        b[0] = 1 + alpha * A;  b[1] = -2 * cs;  b[2] = 1 - alpha * A;
-        a[0] = 1 + alpha / A;  a[1] = -2 * cs;  a[2] = 1 - alpha / A;
-    }
-    else
-    {
-        const double s = type == 0 ? 1 : -1, r = 2 * std::sqrt (A) * alpha;
-        b[0] = A * ((A + 1) - s * (A - 1) * cs + r);  b[1] = s * 2 * A * ((A - 1) - s * (A + 1) * cs);  b[2] = A * ((A + 1) - s * (A - 1) * cs - r);
-        a[0] = (A + 1) + s * (A - 1) * cs + r;        a[1] = -s * 2 * ((A - 1) + s * (A + 1) * cs);     a[2] = (A + 1) + s * (A - 1) * cs - r;
-    }
-    const std::complex<double> z = std::polar (1.0, -juce::MathConstants<double>::twoPi * f / rate);
-    return 20 * std::log10 (std::abs ((b[0] + b[1] * z + b[2] * z * z) / (a[0] + a[1] * z + a[2] * z * z)));
-}
-
-MatchList matchAmps (const StemSpectra& stem, const Library& library, const Settings& s, int cab, float minDrive, float maxDrive)
-{
-    MatchList list;
-    const bool unknownDriveToo = minDrive <= 0 && maxDrive >= 1;
-    const Curves curves (s.low, s.high);
-    std::vector<int> pool;
-    for (int i = 0; i < (int) library.entries.size(); ++i)
-    {
-        const auto& e = library.entries[(size_t) i];
-        if (e.kind == Entry::Kind::amp && (e.drive < 0 ? unknownDriveToo : e.drive >= minDrive && e.drive <= maxDrive) && passesFilter (e.path, s.filter))
-            pool.push_back (i);
-    }
-    if (! curves.valid() || pool.empty() || stem.size() == 0 || cab < 0 || cab >= (int) library.entries.size())
-        return list;
-
-    const VectorXf stemCurve = curves (stem.rowwise().mean().cast<float>()).col (0);
-    const MatrixXf candidates = curves (gather (library, pool, library.bands.col (cab)));
-    const MatrixXd target = ((-candidates).colwise() + stemCurve).cast<double>();
     const int n = curves.count;
-
-    const double freqs[3] = { s.lowShelf, s.bell, s.highShelf }, qs[3] = { 0.7071, 1.0, 0.7071 };
+    const double freqs[3] = { s.lowShelf, s.bell, s.highShelf };
     MatrixXd shapes = MatrixXd::Zero (n, 3);
     if (s.eqDb > 0)
         for (int k = 0; k < 3; ++k)
+        {
+            const auto filter = designEq ((EqBand) (lowShelf + k), freqs[k], s.eqDb, 48000);
             for (int i = 0; i < n; ++i)
-                shapes (i, k) = eqResponse (k, freqs[k], s.eqDb, qs[k], curves.f[i]) / s.eqDb;
+                shapes (i, k) = filter.getDecibels (curves.f[i], 48000) / s.eqDb;
+        }
 
     // Each gain is either free, at the lower limit or at the upper limit. Trying all 27 cases and
     // keeping the best valid one gives the exact optimum.
-    std::vector<Match> all (pool.size());
-    MatrixXd residual = MatrixXd::Zero (n, (Eigen::Index) pool.size());
-    std::vector<double> best (pool.size(), std::numeric_limits<double>::max());
+    std::vector<Match> all ((size_t) target.cols());
+    residual = MatrixXd::Zero (n, target.cols());
+    std::vector<double> best ((size_t) target.cols(), std::numeric_limits<double>::max());
     for (int combo = 0; combo < 27; ++combo)
     {
         const int state[3] = { combo % 3, combo / 3 % 3, combo / 9 };
@@ -459,15 +461,122 @@ MatchList matchAmps (const StemSpectra& stem, const Library& library, const Sett
             }
         }
     }
+    for (size_t i = 0; i < all.size(); ++i)
+        all[i].score = best[i];
+    return all;
+}
+
+Match fitEq (const StemSpectra& stem, const VectorXf& tone, const Settings& s)
+{
+    const Curves curves (s.low, s.high);
+    if (! curves.valid() || stem.size() == 0 || tone.size() != numBands)
+        return {};
+    MatrixXd residual;
+    const MatrixXd target = (curves (stem.rowwise().mean().cast<float>()) - curves (tone)).cast<double>();
+    return solveEq (curves, target, s, residual).front();
+}
+
+DesignedEq designEqCurve (const StemSpectra& stem, const VectorXf& tone, const Settings& s)
+{
+    DesignedEq result;
+    result.values.bellQ = 0.7; // two octaves wide
+    const Curves curves (s.low, s.high);
+    if (! curves.valid() || stem.size() == 0 || tone.size() != numBands)
+        return result;
+
+    const int n = curves.count;
+    VectorXd target = (curves (stem.rowwise().mean().cast<float>()) - curves (tone)).cast<double>().col (0);
+    target.array() -= target.mean(); // overall level does not matter
+
+    // Shapes for a gain of 1 dB on a third-octave grid of frequencies, within the compared range.
+    const std::vector<double> grids[3] = { { 80, 100, 125, 160, 200, 250, 320 },
+                                           { 350, 440, 560, 700, 880, 1100, 1400, 1800, 2200, 2800 },
+                                           { 2000, 2500, 3200, 4000, 5000, 6300, 8000 } };
+    const double size = juce::jmax (0.1, s.eqDb);
+    std::vector<double> hz[3];
+    MatrixXd shapes[3];
+    for (int k = 0; k < 3; ++k)
+    {
+        for (double f : grids[k])
+            if (f >= s.low && f <= s.high)
+                hz[k].push_back (f);
+        if (hz[k].empty())
+            hz[k].push_back (juce::jlimit (s.low, s.high, grids[k][grids[k].size() / 2]));
+        shapes[k].resize (n, (Eigen::Index) hz[k].size());
+        for (size_t j = 0; j < hz[k].size(); ++j)
+        {
+            const auto filter = designEq ((EqBand) (lowShelf + k), hz[k][j], size, 48000, result.values.bellQ);
+            auto column = shapes[k].col ((Eigen::Index) j);
+            for (int i = 0; i < n; ++i)
+                column[i] = filter.getDecibels (curves.f[i], 48000) / size;
+            column.array() -= column.mean();
+        }
+    }
+
+    const double start = target.squaredNorm();
+    double best = std::numeric_limits<double>::max();
+    Eigen::Matrix<double, Eigen::Dynamic, 3> a (n, 3);
+    for (size_t x = 0; x < hz[0].size(); ++x)
+        for (size_t y = 0; y < hz[1].size(); ++y)
+            for (size_t z = 0; z < hz[2].size(); ++z)
+            {
+                a.col (0) = shapes[0].col ((Eigen::Index) x);
+                a.col (1) = shapes[1].col ((Eigen::Index) y);
+                a.col (2) = shapes[2].col ((Eigen::Index) z);
+                const Eigen::Matrix3d g = a.transpose() * a;
+                const Eigen::Vector3d b = a.transpose() * target;
+                Eigen::Vector3d gain = Eigen::Vector3d::Zero();
+                for (int round = 0; round < 200; ++round) // one gain at a time; exact for this convex problem
+                {
+                    const Eigen::Vector3d old = gain;
+                    for (int i = 0; i < 3; ++i)
+                        gain[i] = juce::jlimit (-s.eqDb, s.eqDb, (b[i] - g.row (i).dot (gain) + g (i, i) * gain[i]) / g (i, i));
+                    if ((gain - old).cwiseAbs().maxCoeff() < 1e-5)
+                        break;
+                }
+                const double error = start - 2 * b.dot (gain) + gain.dot (g * gain);
+                if (error < best)
+                {
+                    best = error;
+                    result.values.hz = { s.low, hz[0][x], hz[1][y], hz[2][z], s.high };
+                    result.values.gain = { 0, gain[0], gain[1], gain[2], 0 };
+                }
+            }
+    result.before = std::sqrt (start / n);
+    result.after = std::sqrt (juce::jmax (0.0, best) / n);
+    return result;
+}
+
+MatchList matchAmps (const StemSpectra& stem, const Library& library, const Settings& s, int cab, float minDrive, float maxDrive)
+{
+    MatchList list;
+    const bool unknownDriveToo = minDrive <= 0 && maxDrive >= 1;
+    const Curves curves (s.low, s.high);
+    std::vector<int> pool;
+    for (int i = 0; i < (int) library.entries.size(); ++i)
+    {
+        const auto& e = library.entries[(size_t) i];
+        if (e.kind == Entry::Kind::amp && (e.drive < 0 ? unknownDriveToo : e.drive >= minDrive && e.drive <= maxDrive) && passesFilter (e.path, s.filter))
+            pool.push_back (i);
+    }
+    if (! curves.valid() || pool.empty() || stem.size() == 0 || cab < 0 || cab >= (int) library.entries.size())
+        return list;
+
+    const VectorXf stemCurve = curves (stem.rowwise().mean().cast<float>()).col (0);
+    const MatrixXf candidates = curves (gather (library, pool, library.bands.col (cab)));
+    const MatrixXd target = ((-candidates).colwise() + stemCurve).cast<double>();
+    const int n = curves.count;
+
+    MatrixXd residual;
+    auto all = solveEq (curves, target, s, residual);
 
     std::vector<int> order (pool.size());
     std::iota (order.begin(), order.end(), 0);
     for (size_t i = 0; i < pool.size(); ++i)
     {
         all[i].entry = pool[i];
-        all[i].score = best[i];
     }
-    std::stable_sort (order.begin(), order.end(), [&] (int a, int b) { return best[(size_t) a] < best[(size_t) b]; });
+    std::stable_sort (order.begin(), order.end(), [&] (int a, int b) { return all[(size_t) a].score < all[(size_t) b].score; });
     MatrixXf shapesOnly = candidates;
     shapesOnly.rowwise() -= candidates.colwise().mean().eval();
     pickTop (list, order, shapesOnly, s.top, all);

@@ -194,11 +194,159 @@ void CurveView::paint (juce::Graphics& g)
 }
 
 //==============================================================================
+EqView::EqView (ToneMatchProcessor& p)
+    : processor (p), onAttachment (p.parameters, "eq", on), cutsAttachment (p.parameters, "cuts", cuts), designAttachment (p.parameters, "design", design)
+{
+    on.setTooltip ("Applies this EQ to the sound.");
+    cuts.setTooltip ("Includes the highpass and the lowpass, at the Ignore below and Ignore above frequencies.");
+    design.setTooltip ("Designs a low shelf, a wide bell and a high shelf, within the EQ limit, that bring the cab closer to the stem. "
+                       "Play your guitar for about 10 seconds so that it can hear what goes into the cab.");
+    listen.setTooltip ("Listens again, for example after changing your amp or guitar.");
+    listen.onClick = [this] { processor.startListening(); };
+    addAndMakeVisible (listen);
+    for (auto* b : { &on, &cuts, &design })
+    {
+        b->onStateChange = [this]
+        {
+            listen.setEnabled (design.getToggleState());
+            repaint();
+        };
+        addAndMakeVisible (b);
+    }
+    listen.setEnabled (design.getToggleState());
+}
+
+void EqView::resized()
+{
+    auto top = getLocalBounds().reduced (12, 6).withTrimmedTop (22).removeFromTop (22);
+    design.setBounds (top.removeFromLeft (76));
+    listen.setBounds (top.removeFromLeft (64));
+    on.setBounds (top.removeFromRight (50));
+    cuts.setBounds (top.removeFromRight (62));
+}
+
+void EqView::paint (juce::Graphics& g)
+{
+    g.fillAll (colours::panel);
+    auto area = getLocalBounds().reduced (12, 8);
+    const auto top = area.removeFromTop (18);
+    area.removeFromTop (28);
+    const auto& eq = processor.getEq();
+    const auto heading = ! processor.isListening() ? eq.title
+                                                   : "Listening: play your guitar (" + juce::String ((int) processor.getSecondsHeard()) + " of "
+                                                         + juce::String ((int) InputListener::secondsNeeded) + " s)";
+    g.setFont (font (13.0f));
+    g.setColour (colours::ink);
+    if (! eq.valid)
+    {
+        g.drawText (processor.isListening() ? heading : "EQ", top, juce::Justification::centredLeft);
+        g.setColour (colours::soft);
+        g.drawFittedText (eq.title.isNotEmpty() ? eq.title : "The EQ is shown here after a match.", area, juce::Justification::centred, 2);
+        return;
+    }
+    g.drawText (heading, top, juce::Justification::centredLeft, true);
+
+    const bool isOn = on.getToggleState(), withCuts = cuts.getToggleState();
+    const double rate = processor.getCurrentRate();
+    auto active = [&] (int band) { return withCuts || (band != highpass && band != lowpass); };
+
+    // one column per band: name, frequency, gain
+    static const char* const names[] = { "Highpass", "Low shelf", "Bell", "High shelf", "Lowpass" };
+    auto table = area.removeFromBottom (44);
+    const int column = table.getWidth() / numEqBands;
+    g.setFont (font (11.5f));
+    for (int band = 0; band < numEqBands; ++band)
+    {
+        auto cell = table.removeFromLeft (column);
+        const double hz = eq.values.hz[(size_t) band], gain = eq.values.gain[(size_t) band];
+        g.setColour (colours::soft);
+        g.drawText (names[band], cell.removeFromTop (14), juce::Justification::centred);
+        g.setColour (active (band) ? colours::ink : colours::soft);
+        g.drawText (hz >= 1000 ? juce::String (hz / 1000, 1) + " kHz" : juce::String (juce::roundToInt (hz)) + " Hz", cell.removeFromTop (14), juce::Justification::centred);
+        const auto text = band == highpass || band == lowpass ? juce::String (withCuts ? "12 dB/oct" : "off")
+                                                              : (gain > 0.049 ? "+" : "") + juce::String (std::abs (gain) < 0.05 ? 0.0 : gain, 1) + " dB";
+        g.drawText (text, cell.removeFromTop (14), juce::Justification::centred);
+    }
+
+    area.removeFromBottom (4);
+    auto labels = area.removeFromBottom (14);
+    area.removeFromLeft (30);
+    const auto plot = area.toFloat().reduced (0, 4);
+    const double range = juce::jmax (6.0, std::ceil (processor.settings.eqDb * 1.5));
+    auto x = [&] (double hz) { return plot.getX() + plot.getWidth() * (float) (std::log (hz / 20) / std::log (1000.0)); };
+    auto y = [&] (double db) { return plot.getCentreY() - plot.getHeight() / 2 * (float) (db / range); };
+
+    const double step = range > 12 ? 6 : 3;
+    for (double db = -std::floor (range / step) * step; db <= range; db += step)
+    {
+        g.setColour (juce::approximatelyEqual (db, 0.0) ? colours::soft.withAlpha (0.6f) : colours::line);
+        g.drawHorizontalLine (juce::roundToInt (y (db)), plot.getX(), plot.getRight());
+        g.setColour (colours::soft);
+        g.drawText ((db > 0 ? "+" : "") + juce::String (juce::roundToInt (db)), juce::Rectangle<float> (plot.getX() - 34, y (db) - 7, 28, 14), juce::Justification::centredRight);
+    }
+    for (int hz : { 50, 100, 200, 500, 1000, 2000, 5000, 10000 })
+    {
+        g.setColour (colours::line);
+        g.drawVerticalLine (juce::roundToInt (x (hz)), plot.getY(), plot.getBottom());
+        g.setColour (colours::soft);
+        g.drawText (hz >= 1000 ? juce::String (hz / 1000) + "k" : juce::String (hz), juce::Rectangle<int> (juce::roundToInt (x (hz)) - 18, labels.getY(), 36, 14), juce::Justification::centred);
+    }
+
+    std::array<Biquad, numEqBands> filters;
+    for (int band = 0; band < numEqBands; ++band)
+        filters[(size_t) band] = eq.values.design (band, rate);
+    auto trace = [&] (auto&& decibels)
+    {
+        juce::Path p;
+        for (float px = plot.getX(); px <= plot.getRight(); px += 1.0f)
+        {
+            const double hz = juce::jmin (rate * 0.499, 20 * std::pow (1000.0, (double) ((px - plot.getX()) / plot.getWidth())));
+            const float py = y (juce::jmax (-range * 4, (double) decibels (hz)));
+            px == plot.getX() ? p.startNewSubPath (px, py) : p.lineTo (px, py);
+        }
+        return p;
+    };
+    auto total = [&] (double hz)
+    {
+        double sum = 0;
+        for (int band = 0; band < numEqBands; ++band)
+            if (active (band))
+                sum += filters[(size_t) band].getDecibels (hz, rate);
+        return sum;
+    };
+
+    juce::Graphics::ScopedSaveState clip (g);
+    g.reduceClipRegion (plot.getSmallestIntegerContainer());
+    g.setColour (colours::soft.withAlpha (0.7f));
+    for (int band = 0; band < numEqBands; ++band)
+        if (active (band))
+            g.strokePath (trace ([&] (double hz) { return filters[(size_t) band].getDecibels (hz, rate); }), juce::PathStrokeType (1.0f));
+
+    const auto colour = isOn ? colours::candidate : colours::soft;
+    auto fill = trace (total);
+    const auto line = fill;
+    fill.lineTo (plot.getRight(), y (0));
+    fill.lineTo (plot.getX(), y (0));
+    fill.closeSubPath();
+    g.setColour (colour.withAlpha (0.18f));
+    g.fillPath (fill);
+    g.setColour (colour);
+    g.strokePath (line, juce::PathStrokeType (2.0f, juce::PathStrokeType::curved));
+    for (int band = 0; band < numEqBands; ++band)
+        if (active (band))
+        {
+            const double hz = eq.values.hz[(size_t) band];
+            g.fillEllipse (juce::Rectangle<float> (8, 8).withCentre ({ x (hz), y (total (hz)) }));
+        }
+}
+
+//==============================================================================
 ToneMatchEditor::ToneMatchEditor (ToneMatchProcessor& p)
     : AudioProcessorEditor (p), processor (p),
       cabs (ResultTable::Type::cabs, "1. Cab", "Same resonances. Broad EQ is ignored."),
       amps (ResultTable::Type::amps, "2. Amp for this cab", "Whole tone, after the EQ allowed above."),
       rigs (ResultTable::Type::rigs, "Or: complete rigs", "Amp and cab in one, same resonances."),
+      eqView (p),
       inputAttachment (p.parameters, "input", input), outputAttachment (p.parameters, "output", output)
 {
     look.setColourScheme (juce::LookAndFeel_V4::getDarkColourScheme());
@@ -215,7 +363,7 @@ ToneMatchEditor::ToneMatchEditor (ToneMatchProcessor& p)
     setLookAndFeel (&look);
 
     for (auto* c : std::initializer_list<juce::Component*> { &libraryButton, &stemButton, &matchButton, &libraryLabel, &stemLabel, &statusLabel,
-                                                            &filterLabel, &filter, &drive, &cabs, &amps, &rigs, &curve, &namTitle, &irTitle,
+                                                            &filterLabel, &filter, &drive, &cabs, &amps, &rigs, &curve, &eqView, &namTitle, &irTitle,
                                                             &namLabel, &irLabel, &inputLabel, &outputLabel, &namOpen, &irOpen, &namClear, &irClear,
                                                             &input, &output })
         addAndMakeVisible (c);
@@ -276,7 +424,10 @@ ToneMatchEditor::ToneMatchEditor (ToneMatchProcessor& p)
         shownList = &processor.getResults().rigs;
         shownEntry = m.entry;
         if (e.kind == Entry::Kind::tonex)
-            return processor.setStatus ("Open the preset \"" + e.name + "\" in TONEX. It cannot be played in here.");
+        {
+            processor.useTonex (m.entry);
+            return processor.setStatus ("Open \"" + e.name + "\" in TONEX and put TONEX before this plugin. The amp and cab here are off; only the EQ is applied.");
+        }
         const auto error = processor.loadNam (juce::File (e.path));
         if (error.isEmpty())
             processor.clearIr();
@@ -310,7 +461,7 @@ ToneMatchEditor::ToneMatchEditor (ToneMatchProcessor& p)
     processor.addChangeListener (this);
     refresh();
     setResizable (true, true);
-    setResizeLimits (900, 560, 2400, 1600);
+    setResizeLimits (1000, 600, 2400, 1600);
     setSize (1120, 720);
 }
 
@@ -329,7 +480,12 @@ void ToneMatchEditor::addSetting (juce::Slider& s, const juce::String& name, con
     s.setTextValueSuffix (suffix);
     s.setTooltip (tip + " Double-click the number to type.");
     s.setValue (target, juce::dontSendNotification);
-    s.onValueChange = [&s, &target] { target = s.getValue(); };
+    s.onValueChange = [this, &s, &target]
+    {
+        target = s.getValue();
+        processor.updateEq();
+        startTimer (300); // the amp list is longer work: wait until the slider rests
+    };
     settingNames.push_back ({ &s, name });
     addAndMakeVisible (s);
 }
@@ -345,8 +501,15 @@ void ToneMatchEditor::chooseFile (const juce::String& title, const juce::File& s
                           });
 }
 
+void ToneMatchEditor::timerCallback()
+{
+    stopTimer();
+    processor.rankAmpsFor (processor.getResults().cabEntry);
+}
+
 void ToneMatchEditor::refresh()
 {
+    eqView.repaint();
     const auto& r = processor.getResults();
     auto text = [] (juce::Label& l, const juce::File& f, const juce::String& none)
     {
@@ -456,7 +619,7 @@ void ToneMatchEditor::resized()
     area.removeFromTop (12);
     statusLabel.setBounds (area.removeFromBottom (22).translated (-4, 0));
     area.removeFromBottom (4);
-    auto bottom = area.removeFromBottom (juce::jlimit (170, 300, area.getHeight() * 2 / 5));
+    auto bottom = area.removeFromBottom (juce::jlimit (190, 330, area.getHeight() * 45 / 100));
     area.removeFromBottom (12);
 
     const int gap = 12, width = (area.getWidth() - 2 * gap) / 3;
@@ -469,7 +632,9 @@ void ToneMatchEditor::resized()
 
     auto side = bottom.removeFromRight (330);
     bottom.removeFromRight (16);
-    curve.setBounds (bottom);
+    curve.setBounds (bottom.removeFromLeft ((bottom.getWidth() - gap) / 2));
+    bottom.removeFromLeft (gap);
+    eqView.setBounds (bottom);
 
     auto slot = [&side] (juce::Label& title, juce::Label& name, juce::TextButton& open, juce::TextButton& clear)
     {

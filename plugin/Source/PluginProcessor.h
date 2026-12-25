@@ -4,11 +4,14 @@
 #include <juce_dsp/juce_dsp.h>
 
 #include "Analysis.h"
+#include "Eq.h"
+#include "InputListener.h"
 #include "NamPlayer.h"
 
 class ToneMatchProcessor final : public juce::AudioProcessor,
                                  public juce::ChangeBroadcaster,
-                                 private juce::AsyncUpdater
+                                 private juce::AsyncUpdater,
+                                 private juce::Timer
 {
 public:
     ToneMatchProcessor();
@@ -33,6 +36,24 @@ public:
     /** Ranks the amps again for a cab from the library. */
     void rankAmpsFor (int cabEntry);
     bool isMatching() const { return busy; }
+
+    /** Works out the EQ for the loaded tone again; call it after changing `settings`. */
+    void updateEq();
+    /** Switches the amp and cab off and fits the EQ to a TONEX preset; TONEX itself goes before this plugin. */
+    void useTonex (int entry);
+    struct EqResult
+    {
+        bool valid = false;
+        tonematch::EqValues values;
+        juce::String title;
+    };
+    const EqResult& getEq() const { return eq; }
+
+    /** Hears the signal in front of the cab for a while; the designed EQ is then fitted to it. */
+    void startListening();
+    bool isListening() const { return listener.isListening(); }
+    double getSecondsHeard() const { return listener.getSecondsHeard(); }
+    double getCurrentRate() const { return currentRate; }
 
     tonematch::Settings settings;
     float minDrive = 0.0f, maxDrive = 1.0f;
@@ -79,8 +100,13 @@ public:
 
 private:
     void handleAsyncUpdate() override;
+    void timerCallback() override;
+    void forgetHeard();
+    bool isDesigning() const { return design->load() > 0.5f; }
     void swapNam (std::unique_ptr<NamPlayer>);
     void updateLatency();
+    void fitEqToTone();
+    void publishEq();
 
     juce::File namFile, irFile, libraryFile, stemFile;
 
@@ -89,7 +115,21 @@ private:
     juce::dsp::Convolution cab { juce::dsp::Convolution::NonUniform { 512 } };
     std::atomic<bool> cabLoaded { false };
     juce::SmoothedValue<float> inputGain, outputGain;
-    std::vector<float> mono;
+
+    EqResult eq;
+    InputListener listener;
+    Eigen::VectorXf heard, irBands; // empty when unknown
+    std::vector<float> rawInput;
+    bool wasDesigning = false;
+    int shownSeconds = 0;
+    int tonexEntry = -1;
+    std::array<tonematch::EqPlayer, 2> eqPlayers;
+    std::atomic<bool> namLoaded { false };
+    std::array<std::atomic<float>, tonematch::numEqBands> eqHz {}, eqGain {}; // message thread to audio thread
+    std::atomic<float> eqBellQ { 1.0f };
+    std::atomic<bool> eqValid { false };
+    std::atomic<float>*eqOn = nullptr, *eqCuts = nullptr, *design = nullptr;
+    std::vector<float> mono, right;
     double currentRate = 48000;
     int currentBlock = 512;
     std::atomic<float>*inputDb = nullptr, *outputDb = nullptr;

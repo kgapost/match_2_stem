@@ -5,6 +5,8 @@
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <Eigen/Dense>
 
+#include "Eq.h"
+
 #include <optional>
 #include <vector>
 
@@ -61,10 +63,31 @@ std::optional<StemSpectra> measureStem (const juce::File&, juce::AudioFormatMana
 
 StemSpectra measureStem (const juce::AudioBuffer<float>&, double sampleRate);
 
+/** Samples per analysis frame: about a third of a second. */
+int getFrameSize (double sampleRate);
+
+/** Power in every band of one frame of getFrameSize() samples. */
+Eigen::VectorXd measureFrame (const float*, int numSamples, double sampleRate);
+
+/** Power response of a cab IR in every band. */
+Eigen::VectorXf measureIr (const juce::AudioBuffer<float>&, double sampleRate);
+
 bool passesFilter (const juce::String& path, const juce::String& filter);
 
 /** Ranks cab IRs or full rigs by their resonances only; anything a broad EQ could change is ignored. */
 MatchList matchResonances (const StemSpectra&, const Library&, const Settings&, bool fullRigs);
+
+/** The gains (low shelf, bell, high shelf) that bring one tone closest to the stem, and the dB left over. */
+Match fitEq (const StemSpectra&, const Eigen::VectorXf& toneBands, const Settings&);
+
+struct DesignedEq
+{
+    EqValues values;
+    double before = 0, after = 0; // average difference to the stem in dB
+};
+
+/** Like fitEq, but also finds the best frequencies for the shelves and a wide bell. */
+DesignedEq designEqCurve (const StemSpectra&, const Eigen::VectorXf& toneBands, const Settings&);
 
 /** Ranks amps by how well amp + the given cab reach the stem's whole curve with the limited EQ.
     minDrive..maxDrive limits how distorted they may be. */

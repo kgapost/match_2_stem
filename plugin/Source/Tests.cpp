@@ -1,7 +1,7 @@
 // Command-line access to the plugin's own code, for checking it without a DAW.
 //   tone_match_tests match library.tmlib stem.wav [filter]            ranks, one line per result
 //   tone_match_tests render in.wav out.wav rate block nam|- ir|-      plays a file through the plugin
-//   tone_match_tests window library.tmlib stem.wav out.png            picture of the window after a match
+//   tone_match_tests window library.tmlib stem.wav out.png [tonex|played.wav]    picture of the window after a match
 #include "PluginEditor.h"
 
 #include <iostream>
@@ -103,6 +103,42 @@ static int window (const juce::StringArray& a)
     pumpMessages (300);
     std::cout << p.getStatus() << "\nnam " << p.getNamFile().getFileName() << "\nir " << p.getIrFile().getFileName() << "\n";
 
+    if (a.size() == 5 && a[4] != "tonex") // play a recording into the plugin and let it design the EQ
+    {
+        p.parameters.getParameter ("design")->setValueNotifyingHost (1.0f);
+        pumpMessages (250);
+        juce::AudioFormatManager formats;
+        formats.registerBasicFormats();
+        std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (juce::File (a[4])));
+        juce::AudioBuffer<float> block (2, 512);
+        juce::MidiBuffer midi;
+        block.clear();
+        for (int i = 0; i < 300; ++i) // three silent seconds must not count
+            p.processBlock (block, midi);
+        pumpMessages (250);
+        std::cout << "after silence: " << juce::String (p.getSecondsHeard(), 1) << " s heard\n";
+        for (juce::int64 pos = 0; p.isListening() && pos + 512 <= reader->lengthInSamples; pos += 512)
+        {
+            reader->read (&block, 0, 512, pos, true, true);
+            p.processBlock (block, midi);
+            if (pos % 48128 == 0)
+                pumpMessages (110);
+        }
+        pumpMessages (300);
+        std::cout << "still listening: " << (p.isListening() ? "yes" : "no") << ", frequencies";
+        for (double hz : p.getEq().values.hz)
+            std::cout << " " << hz;
+        std::cout << "\n";
+    }
+    if (a.size() == 5 && a[4] == "tonex") // choose the best TONEX preset
+        for (const auto& m : p.getResults().rigs.rows)
+            if (p.getResults().library->entries[(size_t) m.entry].kind == tonematch::Entry::Kind::tonex)
+            {
+                p.useTonex (m.entry);
+                pumpMessages (300);
+                break;
+            }
+
     // Saving and restoring must bring back the same amp and cab.
     juce::MemoryBlock state;
     p.getStateInformation (state);
@@ -111,6 +147,67 @@ static int window (const juce::StringArray& a)
     q.prepareToPlay (48000, 512);
     q.setStateInformation (state.getData(), (int) state.getSize());
     std::cout << "restored " << (q.getNamFile() == p.getNamFile() && q.getIrFile() == p.getIrFile() && q.getStemFile() == p.getStemFile() ? "yes" : "NO") << "\n";
+
+    // The sound of the EQ must follow the graph: same amp and cab, with and without it.
+    std::cout << "eq " << (p.getEq().valid ? "valid" : "none") << " '" << p.getEq().title << "' gains";
+    for (double g : p.getEq().values.gain)
+        std::cout << " " << juce::String (g, 3);
+    std::cout << "\n";
+    if (p.getEq().valid)
+        for (double rate : { 44100.0, 48000.0, 96000.0 })
+            for (bool cuts : { false, true })
+            {
+                constexpr int order = 17, size = 1 << order;
+                std::vector<float> spectra[2];
+                for (int on = 0; on < 2; ++on)
+                {
+                    ToneMatchProcessor r;
+                    r.setPlayConfigDetails (2, 2, rate, 512);
+                    r.prepareToPlay (rate, 512);
+                    r.setStateInformation (state.getData(), (int) state.getSize());
+                    r.parameters.getParameter ("eq")->setValueNotifyingHost ((float) on);
+                    r.parameters.getParameter ("cuts")->setValueNotifyingHost (cuts ? 1.0f : 0.0f);
+                    juce::MidiBuffer midi;
+                    juce::AudioBuffer<float> block (2, 512);
+                    for (int i = 0; i < 60; ++i)
+                    {
+                        block.clear();
+                        r.processBlock (block, midi);
+                        juce::Thread::sleep (5);
+                    }
+                    juce::Random random (1);
+                    std::vector<float> sound ((size_t) size * 2, 0.0f);
+                    for (int pos = 0; pos < size; pos += 512)
+                    {
+                        for (int i = 0; i < 512; ++i)
+                            for (int c = 0; c < 2; ++c)
+                                block.setSample (c, i, c > 0 ? block.getSample (0, i) : pos + i < size / 2 ? random.nextFloat() * 0.2f - 0.1f : 0.0f);
+                        r.processBlock (block, midi);
+                        std::copy_n (block.getReadPointer (0), 512, sound.begin() + pos);
+                    }
+                    juce::dsp::FFT (order).performFrequencyOnlyForwardTransform (sound.data(), true);
+                    spectra[on] = sound;
+                }
+                double worst = 0, at = 0;
+                for (int i = 0; i < size / 2; ++i)
+                {
+                    const double hz = i * rate / size;
+                    if (hz < 40 || hz > 15000)
+                        continue;
+                    double expected = 0;
+                    for (int band = 0; band < tonematch::numEqBands; ++band)
+                        if (cuts || (band != tonematch::highpass && band != tonematch::lowpass))
+                            expected += q.getEq().values.design (band, rate).getDecibels (hz, rate);
+                    const double heard = 20 * std::log10 (spectra[1][(size_t) i] / (double) spectra[0][(size_t) i]);
+                    if (std::abs (heard - expected) > worst)
+                    {
+                        worst = std::abs (heard - expected);
+                        at = hz;
+                    }
+                }
+                std::cout << "eq at " << rate << " Hz" << (cuts ? " with cuts" : "") << ": largest difference between graph and sound " << juce::String (worst, 4)
+                          << " dB (at " << (int) at << " Hz)\n";
+            }
 
     juce::File out (a[3]);
     out.deleteFile();
@@ -127,7 +224,7 @@ int wmain (int argc, wchar_t** argv)
         a.add (juce::String (argv[i]));
     if (a.size() >= 3 && a[0] == "match")  return match (a);
     if (a.size() == 7 && a[0] == "render") return render (a);
-    if (a.size() == 4 && a[0] == "window") return window (a);
+    if ((a.size() == 4 || a.size() == 5) && a[0] == "window") return window (a);
     std::cerr << "usage: match | render | window (see Tests.cpp)\n";
     return 2;
 }
