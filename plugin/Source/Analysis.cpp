@@ -416,9 +416,8 @@ static std::vector<Match> solveEq (const Curves& curves, const MatrixXd& target,
     if (s.eqDb > 0)
         for (int k = 0; k < 3; ++k)
         {
-            const auto filter = designEq ((EqBand) (lowShelf + k), freqs[k], s.eqDb, 48000);
             for (int i = 0; i < n; ++i)
-                shapes (i, k) = filter.getDecibels (curves.f[i], 48000) / s.eqDb;
+                shapes (i, k) = idealDecibels ((EqBand) (lowShelf + k), freqs[k], s.eqDb, curves.f[i]) / s.eqDb;
         }
 
     // Each gain is either free, at the lower limit or at the upper limit. Trying all 27 cases and
@@ -505,10 +504,9 @@ DesignedEq designEqCurve (const StemSpectra& stem, const VectorXf& tone, const S
         shapes[k].resize (n, (Eigen::Index) hz[k].size());
         for (size_t j = 0; j < hz[k].size(); ++j)
         {
-            const auto filter = designEq ((EqBand) (lowShelf + k), hz[k][j], size, 48000, result.values.bellQ);
             auto column = shapes[k].col ((Eigen::Index) j);
             for (int i = 0; i < n; ++i)
-                column[i] = filter.getDecibels (curves.f[i], 48000) / size;
+                column[i] = idealDecibels ((EqBand) (lowShelf + k), hz[k][j], size, curves.f[i], result.values.bellQ) / size;
             column.array() -= column.mean();
         }
     }

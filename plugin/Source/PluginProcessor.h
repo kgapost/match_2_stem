@@ -125,8 +125,8 @@ private:
     int tonexEntry = -1;
     std::array<tonematch::EqPlayer, 2> eqPlayers;
     std::atomic<bool> namLoaded { false };
-    std::array<std::atomic<float>, tonematch::numEqBands> eqHz {}, eqGain {}; // message thread to audio thread
-    std::atomic<float> eqBellQ { 1.0f };
+    juce::SpinLock eqLock; // the audio thread never waits for it
+    tonematch::EqFilters newEqFilters, eqFilters; // the second one belongs to the audio thread
     std::atomic<bool> eqValid { false };
     std::atomic<float>*eqOn = nullptr, *eqCuts = nullptr, *design = nullptr;
     std::vector<float> mono, right;

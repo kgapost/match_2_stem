@@ -267,21 +267,18 @@ class TonexSession:
 
 
 # ------------------------------------------------------------------ EQ and matching
-def eq_db(kind, f0, gain, q, freqs, rate=48000):
-    """Response in dB of a standard (RBJ cookbook) shelf or bell."""
-    A, w0 = 10 ** (gain / 40), 2 * np.pi * f0 / rate
-    cs, alpha = np.cos(w0), np.sin(w0) / (2 * q)
+def eq_db(kind, f0, gain, q, freqs):
+    """Response in dB of an ideal analog shelf or bell (the usual RBJ cookbook shapes)."""
+    A, s = 10 ** (gain / 40), 1j * np.asarray(freqs) / f0
     if kind == "bell":
-        b, a = (1 + alpha * A, -2 * cs, 1 - alpha * A), (1 + alpha / A, -2 * cs, 1 - alpha / A)
+        h = (s * s + s * A / q + 1) / (s * s + s / (A * q) + 1)
     else:
-        s = 1 if kind == "low" else -1
-        r = 2 * np.sqrt(A) * alpha
-        b = (A * ((A + 1) - s * (A - 1) * cs + r), s * 2 * A * ((A - 1) - s * (A + 1) * cs),
-             A * ((A + 1) - s * (A - 1) * cs - r))
-        a = ((A + 1) + s * (A - 1) * cs + r, -s * 2 * ((A - 1) + s * (A + 1) * cs),
-             (A + 1) + s * (A - 1) * cs - r)
-    z = np.exp(-2j * np.pi * np.asarray(freqs) / rate)
-    return 20 * np.log10(np.abs((b[0] + b[1] * z + b[2] * z * z) / (a[0] + a[1] * z + a[2] * z * z)))
+        r = np.sqrt(A) / q
+        if kind == "low":
+            h = A * (s * s + r * s + A) / (A * s * s + r * s + 1)
+        else:
+            h = A * (A * s * s + r * s + 1) / (s * s + r * s + A)
+    return 20 * np.log10(np.abs(h))
 
 
 def fit(target, shapes, limit):

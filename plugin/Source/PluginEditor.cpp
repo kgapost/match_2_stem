@@ -292,9 +292,7 @@ void EqView::paint (juce::Graphics& g)
         g.drawText (hz >= 1000 ? juce::String (hz / 1000) + "k" : juce::String (hz), juce::Rectangle<int> (juce::roundToInt (x (hz)) - 18, labels.getY(), 36, 14), juce::Justification::centred);
     }
 
-    std::array<Biquad, numEqBands> filters;
-    for (int band = 0; band < numEqBands; ++band)
-        filters[(size_t) band] = eq.values.design (band, rate);
+    const auto filters = eq.values.designAll (rate);
     auto trace = [&] (auto&& decibels)
     {
         juce::Path p;

@@ -2,6 +2,7 @@
 //   tone_match_tests match library.tmlib stem.wav [filter]            ranks, one line per result
 //   tone_match_tests render in.wav out.wav rate block nam|- ir|-      plays a file through the plugin
 //   tone_match_tests window library.tmlib stem.wav out.png [tonex|played.wav]    picture of the window after a match
+//   tone_match_tests quality                                          sound quality of the EQ
 #include "PluginEditor.h"
 
 #include <iostream>
@@ -216,15 +217,115 @@ static int window (const juce::StringArray& a)
     return png.writeImageToStream (editor->createComponentSnapshot (editor->getLocalBounds()), stream) ? 0 : 1;
 }
 
+/** Sound quality of the EQ by itself. */
+static int quality()
+{
+    using namespace tonematch;
+    std::cout << "largest difference to the ideal analog EQ, 20 Hz - 20 kHz, where that is above -30 dB\n";
+    for (double rate : { 44100.0, 48000.0, 88200.0, 96000.0, 192000.0 })
+    {
+        std::cout << "  " << (int) rate << " Hz:";
+        const char* names[] = { "highpass", "low shelf", "bell", "high shelf", "lowpass" };
+        const std::vector<double> centres[] = { { 20, 80, 400, 2000 }, { 40, 80, 200, 320, 1000 }, { 100, 350, 800, 2800, 6000 },
+                                                { 1000, 2000, 4000, 8000, 12000 }, { 1000, 3000, 5000, 7000, 10000, 13000, 16000, 20000 } };
+        for (int band = 0; band < numEqBands; ++band)
+            for (double limit : { 2.0, 12.0 })
+            {
+                double worst = 0;
+                for (double hz : centres[band])
+                    for (double gain : { -limit, limit })
+                        for (double q : { 0.7, 1.0 })
+                        {
+                            const auto f = designEq ((EqBand) band, hz, gain, rate, q);
+                            for (double x = 20; x < juce::jmin (20000.0, rate * 0.4999); x *= 1.01)
+                                if (const double ideal = idealDecibels ((EqBand) band, hz, gain, x, q); ideal > -30)
+                                    worst = juce::jmax (worst, std::abs (f.getDecibels (x, rate) - ideal));
+                        }
+                if (limit < 3 || (band != highpass && band != lowpass))
+                    std::cout << "  " << names[band] << (band == highpass || band == lowpass ? "" : limit < 3 ? " 2dB" : " 12dB") << " " << juce::String (worst, 3);
+            }
+        std::cout << "\n";
+    }
+
+    // A pure tone: everything else that comes out is noise, distortion or crackle.
+    auto stray = [] (bool moving, double rate)
+    {
+        constexpr int order = 15, size = 1 << order;
+        EqValues v;
+        v.gain = { 0, 2, -2, 2, 0 };
+        EqPlayer player;
+        player.prepare (rate);
+        const double tone = std::round (200 * size / rate) * rate / size;
+        std::vector<float> sound ((size_t) size * 2);
+        std::vector<double> spectrum;
+        double worst = -400;
+        auto filters = v.designAll (rate);
+        for (int start = -size; start < size * (moving ? 8 : 1); start += 64)
+        {
+            if (moving && start >= 0 && start % 512 == 0) // like dragging a slider, with the switches flicked as well
+            {
+                const double phase = start / rate * 6;
+                v.gain[bell] = 2 * std::sin (phase);
+                v.hz[bell] = 800 * std::exp2 (std::sin (phase * 0.7));
+                filters = v.designAll (rate);
+            }
+            float block[64];
+            for (int i = 0; i < 64; ++i)
+                block[i] = (float) (0.5 * std::sin (juce::MathConstants<double>::twoPi * tone * (start + size + i) / rate));
+            const bool flick = moving && (start / 16384) % 2 == 1;
+            player.process (block, 64, filters, ! (moving && (start / 32768) % 4 == 3), ! flick);
+            const int at = ((start % size) + size) % size;
+            std::copy_n (block, 64, sound.begin() + at);
+            if (start < 0 || at + 64 < size)
+                continue;
+            for (int i = 0; i < size; ++i) // Blackman-Harris window
+            {
+                const double x = juce::MathConstants<double>::twoPi * i / size;
+                sound[(size_t) i] *= (float) (0.35875 - 0.48829 * std::cos (x) + 0.14128 * std::cos (2 * x) - 0.01168 * std::cos (3 * x));
+            }
+            std::fill (sound.begin() + size, sound.end(), 0.0f);
+            juce::dsp::FFT (order).performFrequencyOnlyForwardTransform (sound.data(), true);
+            double peak = 0, other = 0;
+            for (int i = 0; i < size / 2; ++i)
+                (i * rate / size > (moving ? 1000 : 300) ? other : peak) = juce::jmax (i * rate / size > (moving ? 1000 : 300) ? other : peak, (double) sound[(size_t) i]);
+            worst = juce::jmax (worst, 20 * std::log10 (other / peak + 1e-20));
+        }
+        return worst;
+    };
+    for (double rate : { 44100.0, 96000.0 })
+        std::cout << "  " << (int) rate << " Hz: strongest unwanted sound at rest " << (int) stray (false, rate) << " dB, while controls move and switches flick "
+                  << (int) stray (true, rate) << " dB\n";
+
+    EqValues v;
+    v.gain = { 0, 2, -2, 2, 0 };
+    const auto filters = v.designAll (48000);
+    EqPlayer player;
+    player.prepare (48000);
+    std::vector<float> noise (48000 * 20);
+    juce::Random random (1);
+    for (auto& x : noise)
+        x = random.nextFloat() - 0.5f;
+    auto t = juce::Time::getMillisecondCounterHiRes();
+    for (size_t i = 0; i < noise.size(); i += 64)
+        player.process (noise.data() + i, 64, filters, true, true);
+    std::cout << "  cpu " << juce::String ((juce::Time::getMillisecondCounterHiRes() - t) / 200, 2) << "% per channel; ";
+    t = juce::Time::getMillisecondCounterHiRes();
+    for (int i = 0; i < 100; ++i)
+        v.designAll (44100.0 + i);
+    std::cout << juce::String ((juce::Time::getMillisecondCounterHiRes() - t) / 100, 2) << " ms to design all filters\n";
+    return 0;
+}
+
 int wmain (int argc, wchar_t** argv)
 {
     juce::ScopedJuceInitialiser_GUI gui;
     juce::StringArray a;
     for (int i = 1; i < argc; ++i)
         a.add (juce::String (argv[i]));
+    if (a.size() == 1 && a[0] == "quality") return quality();
     if (a.size() >= 3 && a[0] == "match")  return match (a);
     if (a.size() == 7 && a[0] == "render") return render (a);
     if ((a.size() == 4 || a.size() == 5) && a[0] == "window") return window (a);
-    std::cerr << "usage: match | render | window (see Tests.cpp)\n";
+    std::cerr << "usage: match | render | window | quality (see Tests.cpp)\n";
     return 2;
 }

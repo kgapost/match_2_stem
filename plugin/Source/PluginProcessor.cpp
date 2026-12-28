@@ -59,6 +59,7 @@ void ToneMatchProcessor::prepareToPlay (double rate, int maxBlock)
     rawInput.assign ((size_t) currentBlock, 0.0f);
     for (auto& player : eqPlayers)
         player.prepare (rate);
+    publishEq(); // the filters depend on the sample rate
     inputGain.reset (rate, 0.02);
     outputGain.reset (rate, 0.02);
     inputGain.setCurrentAndTargetValue (juce::Decibels::decibelsToGain (inputDb->load()));
@@ -73,13 +74,11 @@ void ToneMatchProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
     inputGain.setTargetValue (juce::Decibels::decibelsToGain (inputDb->load()));
     outputGain.setTargetValue (juce::Decibels::decibelsToGain (outputDb->load()));
 
-    EqValues eqValues;
-    for (size_t i = 0; i < numEqBands; ++i)
     {
-        eqValues.hz[i] = eqHz[i];
-        eqValues.gain[i] = eqGain[i];
+        const juce::SpinLock::ScopedTryLockType lock (eqLock);
+        if (lock.isLocked())
+            eqFilters = newEqFilters;
     }
-    eqValues.bellQ = eqBellQ;
     const bool playEq = eqValid && eqOn->load() > 0.5f, playCuts = eqCuts->load() > 0.5f;
 
     for (int start = 0; start < buffer.getNumSamples(); start += currentBlock)
@@ -108,9 +107,9 @@ void ToneMatchProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
         }
 
         listener.push (mono.data(), rawInput.data(), n, currentRate);
-        eqPlayers[0].process (mono.data(), n, eqValues, playEq, playCuts); // before the cab: same result, one channel
+        eqPlayers[0].process (mono.data(), n, eqFilters, playEq, playCuts); // before the cab: same result, one channel
         if (stereo)
-            eqPlayers[1].process (right.data(), n, eqValues, playEq, playCuts);
+            eqPlayers[1].process (right.data(), n, eqFilters, playEq, playCuts);
         else
             eqPlayers[1].rest();
 
@@ -460,11 +459,10 @@ void ToneMatchProcessor::publishEq()
 {
     eq.values.hz[highpass] = settings.low;
     eq.values.hz[lowpass] = settings.high;
-    eqBellQ = (float) eq.values.bellQ;
-    for (size_t i = 0; i < numEqBands; ++i)
+    const auto filters = eq.values.designAll (currentRate);
     {
-        eqHz[i] = (float) eq.values.hz[i];
-        eqGain[i] = (float) eq.values.gain[i];
+        const juce::SpinLock::ScopedLockType lock (eqLock);
+        newEqFilters = filters;
     }
     eqValid = eq.valid;
 }
